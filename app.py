@@ -1,7 +1,7 @@
 import pandas as pd
 import streamlit as st
 
-from extractor_v2 import process_pdf, to_excel_bytes
+from extractor import process_pdf, to_excel_bytes
 
 st.set_page_config(page_title="Coupes pressiométriques → Excel", layout="wide")
 st.title("Coupes pressiométriques → Excel")
