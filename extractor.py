@@ -1,10 +1,10 @@
 """
-Version 2 : lecture plus fiable des coupes pressiométriques.
+Extraction des coupes d'essais pressiométriques (PDF scanné -> tableau Excel).
 
-Dépend de extractor.py (fonctions bas niveau : rendu, OCR, géométrie).
+Version autonome : ce seul fichier remplace l'ancien extractor.py et extractor_v2.py.
 
-Améliorations par rapport à la version 1 :
-- Pl est identifié par la couleur (bleu) ; Pf / Em par la position (rouge).
+Améliorations :
+- Pl identifié par la couleur (bleu) ; Pf / Em par la position (rouge).
 - Pics isolés détectés (ex. 64,8 -> 4,3 -> 64,8) : nouvelle lecture ciblée,
   sinon valeur marquée « suspect ».
 - Lithologie : vocabulaire fermé + correspondance floue ; sinon case vide
@@ -22,13 +22,22 @@ import numpy as np
 import pandas as pd
 from PIL import Image
 
-import extractor as base
-from extractor import (
-    PageSkip, OCR_AVAILABLE, SYMBOL_BAND, TEXT_BAND_FRAC,
-    render, find_vertical_lines, find_plot_frame, detect_pink_lines,
-    detect_symbol_changes, native_words, read_words, reread_numbers,
-    parse_value, cluster_1d, cx, cy, join_words, clean_label, fitz,
-)
+try:
+    import fitz  # PyMuPDF
+except Exception:
+    fitz = None
+
+try:
+    import pytesseract
+
+    OCR_AVAILABLE = True
+except Exception:
+    OCR_AVAILABLE = False
+
+ZOOM = 3
+TEXT_BAND_FRAC = 0.41        # zone de texte de la lithologie (fraction de la largeur Pf..Em)
+SYMBOL_BAND = (0.59, 0.43)   # zone des symboles (hachures), depuis la limite droite de la lithologie
+NUM_RE = re.compile(r"^\d+(?:\.\d+)?$")
 
 # Vocabulaire des lithologies. À compléter avec la légende réelle des coupes.
 # « Calcaire dure » apparaissait dans la v1 : vérifier s'il faut « Calcaire dur ».
@@ -48,6 +57,256 @@ DIGIT_FIX = str.maketrans("OoIl|!SZB", "001111528")
 BLUE_MIN = 35        # B - R au-delà duquel une valeur est considérée bleue
 SPIKE_EM_RATIO = 5   # Em : facteur par rapport aux deux voisins
 SPIKE_PL_ABS = 2.5   # Pl : écart absolu (MPa) par rapport aux deux voisins
+
+
+class PageSkip(Exception):
+    """Page qui n'est pas une coupe pressiométrique exploitable."""
+
+
+# --------------------------------------------------------------------------- #
+# Utilitaires
+# --------------------------------------------------------------------------- #
+def cx(w):
+    return (w[0] + w[2]) / 2
+
+
+def cy(w):
+    return (w[1] + w[3]) / 2
+
+
+def cluster_1d(items, key, tol):
+    items = sorted(items, key=key)
+    groups = []
+    for it in items:
+        if groups and key(it) - key(groups[-1][-1]) <= tol:
+            groups[-1].append(it)
+        else:
+            groups.append([it])
+    return groups
+
+
+def join_words(ws):
+    if not ws:
+        return ""
+    h = float(np.median([w[3] - w[1] for w in ws])) or 1.0
+    lines = cluster_1d(ws, cy, 0.6 * h)
+    return " ".join(
+        " ".join(w[4] for w in sorted(line, key=lambda w: w[0])) for line in lines
+    ).strip()
+
+
+def clean_label(s: str) -> str:
+    s = re.sub(r"[^A-Za-zÀ-ÿ'’\- ]", " ", s)
+    toks = [t for t in s.split() if len(t) > 1 or t.lower() in ("a", "à")]
+    s = " ".join(toks)
+    s = re.sub(r"(?<=\w) a (?=\w)", " à ", s)
+    return s[:1].upper() + s[1:] if s else ""
+
+
+def format_name(name: str, compact: bool) -> str:
+    """SP_Rem_001 -> SP_Rem001 si compact."""
+    name = name.strip("._-/ ").replace("!", "1")
+    m = re.match(r"^(.*?)([_\-]?)([0-9OolI|CQD]{1,4})$", name)
+    if m:
+        digits = m.group(3).translate(str.maketrans("OolI|CQD", "00111000"))
+        name = m.group(1) + m.group(2) + digits
+    if compact:
+        name = re.sub(r"[_\-](\d+)$", r"\1", name)
+    return name
+
+
+def parse_value(text, col):
+    """Lit un nombre ('.' ou ',' décimal). Si la virgule a été perdue par l'OCR, la restitue."""
+    t = re.sub(r"[^0-9.,]", "", str(text)).replace(",", ".")
+    if t.endswith("."):  # chiffre décimal coupé (ex. collé au cadre) : lecture non fiable
+        return None
+    t = t.strip(".")
+    if not t:
+        return None
+    if t.count(".") > 1:
+        head, *rest = t.split(".")
+        t = head + "." + "".join(rest)
+    if "." not in t and len(t) >= 2:
+        # Em : 1 décimale (71.8, 1811.5) ; Pf/Pl : valeur < 10 avec 2 décimales (2.54)
+        t = t[:-1] + "." + t[-1] if col == "Em" else t[0] + "." + t[1:]
+    if not NUM_RE.match(t):
+        return None
+    v = float(t)
+    if col in ("Pf", "Pl") and v >= 20:
+        return None
+    return v
+
+
+# --------------------------------------------------------------------------- #
+# Image
+# --------------------------------------------------------------------------- #
+def render(page):
+    pix = page.get_pixmap(matrix=fitz.Matrix(ZOOM, ZOOM), alpha=False)
+    arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
+    return arr[:, :, :3]
+
+
+def longest_run(col, maxgap=6):
+    idx = np.flatnonzero(col)
+    if idx.size == 0:
+        return 0, 0, 0
+    breaks = np.where(np.diff(idx) > maxgap + 1)[0]
+    starts = np.concatenate(([0], breaks + 1))
+    ends = np.concatenate((breaks, [idx.size - 1]))
+    lens = idx[ends] - idx[starts] + 1
+    i = int(lens.argmax())
+    return int(lens[i]), int(idx[starts[i]]), int(idx[ends[i]])
+
+
+def find_vertical_lines(ink, min_len):
+    colsum = ink.sum(axis=0)
+    cand = []
+    for x in np.flatnonzero(colsum >= min_len):
+        n, y0, y1 = longest_run(ink[:, x])
+        if n >= min_len:
+            cand.append((int(x), y0, y1))
+    lines = []
+    for grp in cluster_1d(cand, key=lambda c: c[0], tol=4):
+        best = max(grp, key=lambda c: c[2] - c[1])
+        lines.append((float(np.mean([c[0] for c in grp])), best[1], best[2]))
+    if lines:  # le cadre = lignes les plus longues ; on écarte les courbes quasi verticales
+        longest = max(l[2] - l[1] for l in lines)
+        lines = [l for l in lines if (l[2] - l[1]) >= 0.8 * longest]
+    return lines
+
+
+def find_plot_frame(gray_ink, x0, x1):
+    band = gray_ink[:, int(x0):int(x1)]
+    rows = np.flatnonzero(band.mean(axis=1) > 0.85)
+    if rows.size == 0:
+        raise PageSkip("cadre horizontal du graphique introuvable")
+    ys = [float(np.mean(g)) for g in cluster_1d(list(rows), key=lambda v: v, tol=3)]
+    if len(ys) < 2:
+        raise PageSkip("cadre horizontal du graphique introuvable")
+    i = int(np.argmax(np.diff(ys)))
+    return ys[i], ys[i + 1]
+
+
+def detect_pink_lines(arr, x0, x1, top, bottom):
+    """Traits roses/rouges pâles : profil de 'rosé' moyenné sur la largeur."""
+    sub = arr[int(top):int(bottom), int(x0):int(x1)].astype(np.float32)
+    pk = np.clip(sub[:, :, 0] - (sub[:, :, 1] + sub[:, :, 2]) / 2, 0, None)
+    prof = pk.mean(axis=1)
+    rows = np.flatnonzero(prof > 4.0)
+    if rows.size == 0:
+        return []
+    out = []
+    for g_ in cluster_1d(list(rows), key=lambda v: v, tol=4):
+        w = prof[g_]
+        out.append(top + float(np.average(g_, weights=w)))
+    return out
+
+
+def detect_symbol_changes(dark, x0, x1, top, bottom, a):
+    """Repli : limites = endroits où la texture des hachures change nettement."""
+    reg = (dark[int(top):int(bottom), int(x0):int(x1)] < 150).astype(np.float32)
+    if reg.shape[0] < 10 or reg.shape[1] < 5:
+        return []
+    dx = np.abs(np.diff(reg, axis=1)).mean(axis=1)[:-1]
+    dy = np.abs(np.diff(reg, axis=0)).mean(axis=1)
+    ink = reg.mean(axis=1)[:-1]
+    feats = np.stack([ink, dx, dy], axis=1)
+    win = max(int(0.5 * a), 4)
+    n = feats.shape[0]
+    score = np.zeros(n)
+    for y in range(win, n - win):
+        score[y] = np.abs(feats[y - win:y].mean(0) - feats[y:y + win].mean(0)).sum()
+    thr = score.mean() + 3 * score.std()
+    out = []
+    for y in np.flatnonzero(score > thr):
+        if out and y - out[-1][-1] <= 0.4 * a:
+            out[-1].append(int(y))
+        else:
+            out.append([int(y)])
+    return [top + float(np.mean(g)) for g in out]
+
+
+# --------------------------------------------------------------------------- #
+# Lecture de texte : texte natif (si présent), sinon OCR
+# --------------------------------------------------------------------------- #
+def native_words(page, rect):
+    if page is None:
+        return []
+    r = fitz.Rect(*[v / ZOOM for v in rect])
+    return [
+        (w[0] * ZOOM, w[1] * ZOOM, w[2] * ZOOM, w[3] * ZOOM, w[4].strip())
+        for w in page.get_text("words", clip=r)
+        if w[4].strip()
+    ]
+
+
+def _tess(img, psm, whitelist=None, lang=None, data=True):
+    cfg = f"--psm {psm}"
+    if whitelist:
+        cfg += f" -c tessedit_char_whitelist={whitelist}"
+    kw = {"config": cfg}
+    if lang:
+        kw["lang"] = lang
+    fn = pytesseract.image_to_data if data else pytesseract.image_to_string
+    if data:
+        kw["output_type"] = pytesseract.Output.DICT
+    try:
+        return fn(img, **kw)
+    except Exception:
+        kw.pop("lang", None)
+        return fn(img, **kw)
+
+
+def ocr_crop(dark, rect, psm=6, whitelist=None, lang=None, thr=150, erase_cols=()):
+    if not OCR_AVAILABLE:
+        return []
+    x0, y0, x1, y1 = [int(v) for v in rect]
+    x0, y0 = max(x0, 0), max(y0, 0)
+    crop = dark[y0:y1, x0:x1]
+    if crop.size == 0:
+        return []
+    bw = np.where(crop < thr, 0, 255).astype(np.uint8)
+    for ex in erase_cols:
+        ex, half = ex if isinstance(ex, tuple) else (ex, 5)
+        a, b = int(ex - x0 - half), int(ex - x0 + half + 1)
+        bw[:, max(a, 0):max(b, 0)] = 255
+    pad = 20
+    img = Image.fromarray(np.pad(bw, pad, constant_values=255))
+    d = _tess(img, psm, whitelist, lang)
+    words = []
+    for i, t in enumerate(d["text"]):
+        t = str(t).strip()
+        if t:
+            l = d["left"][i] - pad + x0
+            tp = d["top"][i] - pad + y0
+            words.append((l, tp, l + d["width"][i], tp + d["height"][i], t))
+    return words
+
+
+def read_words(page, dark, rect, **kw):
+    ws = native_words(page, rect)
+    return ws if ws else ocr_crop(dark, rect, **kw)
+
+
+def reread_numbers(dark, w):
+    """Relit un nombre isolé avec plusieurs réglages (échelle / seuil) ; renvoie les lectures."""
+    if not OCR_AVAILABLE:
+        return []
+    x0, y0, x1, y1 = [int(v) for v in w[:4]]
+    m = 8
+    crop = dark[max(y0 - m, 0):y1 + m, max(x0 - m, 0):x1 + m]
+    if crop.size == 0:
+        return []
+    outs = []
+    for scale, thr in ((1, 120), (1, 160), (2, 140)):
+        c = crop
+        if scale != 1:
+            c = np.array(Image.fromarray(crop).resize(
+                (crop.shape[1] * scale, crop.shape[0] * scale), Image.BICUBIC))
+        bw = np.where(c < thr, 0, 255).astype(np.uint8)
+        img = Image.fromarray(np.pad(bw, 30, constant_values=255))
+        outs.append(_tess(img, 7, "0123456789.,", data=False).strip())
+    return outs
 
 
 # --------------------------------------------------------------------------- #
@@ -116,7 +375,7 @@ def read_name(page, dark, rect):
         if scale > 1:
             c = np.array(Image.fromarray(crop).resize(
                 (crop.shape[1] * scale, crop.shape[0] * scale), Image.BICUBIC))
-        ws = base.ocr_crop(c, (0, 0, c.shape[1], c.shape[0]), psm=psm, lang="fra", thr=thr)
+        ws = ocr_crop(c, (0, 0, c.shape[1], c.shape[0]), psm=psm, lang="fra", thr=thr)
         text = " ".join(w[4] for w in sorted(ws, key=lambda w: (round(cy(w) / 15), w[0])))
         m = NAME_RE.search(text)
         if m:
@@ -185,7 +444,7 @@ def analyze_page(page, page_no, step=0.5, assign="axe", compact_names=True):
     flags_page = []
     raw_name = read_name(page, dark, (lith_hi - 0.20 * Wm, top - 0.25 * (bottom - top), L[3], top))
     if raw_name:
-        name = base.format_name(raw_name, compact_names)
+        name = format_name(raw_name, compact_names)
     else:
         name = f"page_{page_no}"
         flags_page.append("nom non lu")
