@@ -1,16 +1,22 @@
 import pandas as pd
 import streamlit as st
 
-from extractor import process_pdf, to_excel_bytes
+from extractor_v2 import process_pdf, to_excel_bytes
 
 st.set_page_config(page_title="Coupes pressiométriques → Excel", layout="wide")
 st.title("Coupes pressiométriques → Excel")
-st.caption("Charge un ou plusieurs PDF de coupes (Pf, Pl, Em + lithologie) et récupère un tableau Excel. La lecture par OCR prend quelques secondes par page.")
+st.caption(
+    "Charge un ou plusieurs PDF de coupes (Pf, Pl, Em + lithologie) et récupère un tableau Excel. "
+    "La lecture par OCR prend quelques secondes par page. "
+    "Les lignes à vérifier sont signalées dans la colonne « À vérifier »."
+)
 
 with st.sidebar:
     st.header("Paramètres")
-    step = st.number_input("Arrondi de la profondeur (m)", min_value=0.25, max_value=5.0, value=0.5, step=0.25,
-                           help="Profondeur lue sur l'axe, arrondie à ce pas (et limites de couches à 0,5 m).")
+    step = st.number_input(
+        "Arrondi de la profondeur (m)", min_value=0.25, max_value=5.0, value=0.5, step=0.25,
+        help="Profondeur lue sur l'axe, arrondie à ce pas (et limites de couches à 0,5 m).",
+    )
     assign = st.selectbox(
         "Affectation de la lithologie",
         options=["axe", "texte"],
@@ -59,18 +65,28 @@ if st.button("Lancer l'extraction", type="primary"):
         cols = ["Nom du sondage", "Profondeur (m)", "Lithologie"]
         if with_pf:
             cols.append("Pf (MPa)")
-        cols += ["Pl* (MPa)", "Em (MPa)"]
+        cols += ["Pl* (MPa)", "Em (MPa)", "Page", "À vérifier"]
         result = result[["Fichier"] + cols] if len(files) > 1 else result[cols]
 
         st.success(f"{result['Nom du sondage'].nunique()} sondages – {len(result)} lignes")
-        st.dataframe(result, use_container_width=True, height=500)
 
-        empty_lith = int((result["Lithologie"].astype(str).str.strip() == "").sum())
-        missing_val = int(result[["Pl* (MPa)", "Em (MPa)"]].isna().any(axis=1).sum())
-        if empty_lith:
-            st.warning(f"{empty_lith} ligne(s) sans lithologie détectée – à vérifier.")
-        if missing_val:
-            st.warning(f"{missing_val} ligne(s) avec Pl ou Em manquant – à vérifier.")
+        a_verifier = int((result["À vérifier"].astype(str).str.strip() != "").sum())
+        if a_verifier:
+            st.warning(
+                f"{a_verifier} ligne(s) à vérifier — voir la colonne « À vérifier » "
+                "(surlignées en jaune dans l'Excel)."
+            )
+        else:
+            st.info("Aucun doute détecté par les contrôles automatiques.")
+
+        def _highlight(row):
+            return ["background-color: #FFF2CC" if str(row["À vérifier"]).strip() else ""] * len(row)
+
+        st.dataframe(
+            result.style.apply(_highlight, axis=1),
+            use_container_width=True,
+            height=500,
+        )
 
         st.download_button(
             "Télécharger l'Excel",
